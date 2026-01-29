@@ -1,0 +1,679 @@
+"""
+Authentication and Authorization Module
+Handles JWT token verification and role-based access control
+"""
+from fastapi import HTTPException, Security, Depends, status
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from jose import JWTError, jwt
+from datetime import datetime, timedelta
+from typing import Optional, List
+from pydantic import BaseModel
+from app.core.config import settings
+from app.core.database import get_db_client
+import logging
+import uuid
+
+logger = logging.getLogger(__name__)
+
+# Security scheme
+security = HTTPBearer()
+
+
+# =====================================================
+# PYDANTIC MODELS
+# =====================================================
+
+class TokenData(BaseModel):
+    """Token payload data"""
+    user_id: str
+    email: str
+    user_role: str
+    jti: Optional[str] = None  # JWT ID for revocation (optional for backward compatibility)
+    exp: Optional[datetime] = None
+
+
+class TokenPayload(BaseModel):
+    """JWT token payload"""
+    sub: str  # user_id
+    email: str
+    user_role: str
+    jti: str  # JWT ID for token revocation
+    exp: int
+
+
+# =====================================================
+# JWT TOKEN FUNCTIONS
+# =====================================================
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+    """
+    Create JWT access token with JTI (JWT ID) for revocation support
+    
+    Args:
+        data: Dictionary containing user data (user_id, email, role)
+        expires_delta: Optional expiration time delta
+    
+    Returns:
+        Encoded JWT token string with jti and iat claims
+    """
+    to_encode = data.copy()
+    now = datetime.utcnow()
+    
+    # Generate unique JWT ID (jti) for token revocation
+    jti = str(uuid.uuid4())
+    
+    # Calculate expiration
+    if expires_delta:
+        expire = now + expires_delta
+    else:
+        expire = now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    
+    # Add all claims including explicit iat (issued at) for token_valid_after checking
+    to_encode.update({
+        "jti": jti,
+        "iat": now,
+        "exp": expire
+    })
+    
+    encoded_jwt = jwt.encode(
+        to_encode,
+        settings.JWT_SECRET_KEY,
+        algorithm=settings.JWT_ALGORITHM
+    )
+    
+    return encoded_jwt
+
+
+def create_refresh_token(data: dict) -> str:
+    """
+    Create JWT refresh token with longer expiration and JTI for revocation
+    
+    Args:
+        data: Dictionary containing user data
+    
+    Returns:
+        Encoded JWT refresh token string with jti claim
+    """
+    to_encode = data.copy()
+    
+    # Generate unique JWT ID (jti) for token revocation
+    jti = str(uuid.uuid4())
+    to_encode.update({"jti": jti})
+    
+    expire = datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    to_encode.update({"exp": expire})
+    
+    encoded_jwt = jwt.encode(
+        to_encode,
+        settings.JWT_SECRET_KEY,
+        algorithm=settings.JWT_ALGORITHM
+    )
+    
+    return encoded_jwt
+
+
+def verify_token(token: str, db) -> TokenPayload:
+    """
+    Verify and decode JWT token, checking against blacklist and token_valid_after
+    
+    Args:
+        token: JWT token string
+    
+    Returns:
+        TokenPayload with user data
+    
+    Raises:
+        HTTPException: If token is invalid, expired, blacklisted, or issued before token_valid_after
+    """
+    try:
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET_KEY,
+            algorithms=[settings.JWT_ALGORITHM]
+        )
+        
+        user_id: str = payload.get("sub")
+        email: str = payload.get("email")
+        user_role: str = payload.get("user_role")
+        jti: str = payload.get("jti")
+        iat: int = payload.get("iat")  # Issued-at timestamp (Unix timestamp)
+        
+        if user_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid token: missing user_id",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        
+        if not jti:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid token: missing jti",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        
+        # Check if token was issued before user's token_valid_after timestamp (logout_all)
+        if iat:
+            user_response = db.table("profiles").select(
+                "token_valid_after"
+            ).eq("id", user_id).single().execute()
+            
+            if user_response.data and user_response.data.get("token_valid_after"):
+                token_valid_after_str = user_response.data.get("token_valid_after")
+                # Convert iat (Unix timestamp) to datetime
+                token_issued_at = datetime.utcfromtimestamp(iat)
+                # Parse token_valid_after timestamp
+                # Handle both ISO format with and without 'Z'
+                if token_valid_after_str.endswith('Z'):
+                    token_valid_after_dt = datetime.fromisoformat(token_valid_after_str.replace('Z', '+00:00')).replace(tzinfo=None)
+                elif '+' in token_valid_after_str:
+                    token_valid_after_dt = datetime.fromisoformat(token_valid_after_str).replace(tzinfo=None)
+                else:
+                    token_valid_after_dt = datetime.fromisoformat(token_valid_after_str)
+                
+                # Reject token if it was issued before the logout_all timestamp
+                if token_issued_at < token_valid_after_dt:
+                    logger.warning(f"Token issued before logout_all timestamp for user {user_id}")
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Token has been revoked (logged out from all devices)",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+        
+        # Check if token is blacklisted (for single logout)
+        if jti:
+            blacklist_check = db.table("token_blacklist").select("id").eq("token_jti", jti).execute()
+            if blacklist_check.data:
+                logger.warning(f"Blocked attempt to use blacklisted token")
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Token has been revoked",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        
+        return TokenPayload(sub=user_id, email=email, user_role=user_role, jti=jti, exp=payload.get("exp"))
+    
+    except JWTError as e:
+        logger.error(f"JWT verification failed: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def verify_refresh_token(token: str, db) -> dict:
+    """
+    Verify and decode JWT refresh token, checking against blacklist and token_valid_after
+    
+    Args:
+        token: JWT refresh token string
+    
+    Returns:
+        Dictionary with token data
+    
+    Raises:
+        HTTPException: If token is invalid, expired, blacklisted, or issued before token_valid_after
+    """
+    try:
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET_KEY,
+            algorithms=[settings.JWT_ALGORITHM]
+        )
+        
+        user_id: str = payload.get("sub")
+        email: str = payload.get("email")
+        user_role: str = payload.get("user_role")
+        jti: str = payload.get("jti")
+        iat: int = payload.get("iat")  # Issued-at timestamp
+        
+        if user_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid refresh token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        
+        # Check if refresh token was issued before user's token_valid_after timestamp (logout_all)
+        if iat:
+            user_response = db.table("profiles").select(
+                "token_valid_after"
+            ).eq("id", user_id).single().execute()
+            
+            if user_response.data and user_response.data.get("token_valid_after"):
+                token_valid_after_str = user_response.data.get("token_valid_after")
+                # Convert iat (Unix timestamp) to datetime
+                token_issued_at = datetime.utcfromtimestamp(iat)
+                # Parse token_valid_after timestamp
+                if token_valid_after_str.endswith('Z'):
+                    token_valid_after_dt = datetime.fromisoformat(token_valid_after_str.replace('Z', '+00:00')).replace(tzinfo=None)
+                elif '+' in token_valid_after_str:
+                    token_valid_after_dt = datetime.fromisoformat(token_valid_after_str).replace(tzinfo=None)
+                else:
+                    token_valid_after_dt = datetime.fromisoformat(token_valid_after_str)
+                
+                # Reject refresh token if it was issued before the logout_all timestamp
+                if token_issued_at < token_valid_after_dt:
+                    logger.warning(f"Refresh token issued before logout_all timestamp for user {user_id}")
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Refresh token has been revoked (logged out from all devices)",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+        
+        # Check if refresh token is blacklisted (for single logout)
+        if jti:
+            blacklist_check = db.table("token_blacklist").select("id").eq("token_jti", jti).execute()
+            if blacklist_check.data:
+                logger.warning(f"Attempt to use blacklisted refresh token: {jti}")
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Refresh token has been revoked",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        
+        return {
+            "sub": user_id,
+            "email": email,
+            "user_role": user_role,
+            "jti": jti
+        }
+    
+    except JWTError as e:
+        logger.error(f"Refresh token verification failed: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+# =====================================================
+# TOKEN REVOCATION FUNCTIONS
+# =====================================================
+
+def revoke_token(db, token_jti: str, user_id: str, token_type: str, expires_at: datetime, reason: str = "logout") -> bool:
+    """
+    Add token to blacklist to revoke it
+    
+    Args:
+        token_jti: JWT ID (jti claim) of the token to revoke
+        user_id: User ID who owns the token
+        token_type: 'access' or 'refresh' (unused, for backward compatibility)
+        expires_at: Token expiration timestamp
+        reason: Reason for revocation (unused, for backward compatibility)
+    
+    Returns:
+        True if successfully blacklisted
+    
+    Raises:
+        HTTPException: If blacklist insertion fails
+    """
+    try:
+        logger.info(f"Attempting to revoke token for user {user_id}")
+        
+        # Note: token_blacklist table only has: id, user_id, token_jti, expires_at, created_at
+        result = db.table("token_blacklist").insert({
+            "token_jti": token_jti,
+            "user_id": user_id,
+            "expires_at": expires_at.isoformat()
+        }).execute()
+        
+        if result.data:
+            logger.info(f" Token successfully revoked: {token_jti}")
+            return True
+        
+        logger.warning(f"Token revocation returned no data: {token_jti}")
+        return False
+    except Exception as e:
+        logger.error(f"Failed to revoke token: {str(e)}")
+        logger.error(f"Exception type: {type(e).__name__}")
+        logger.error(f"Exception details: {repr(e)}")
+        if hasattr(e, 'message'):
+            logger.error(f"Exception message: {e.message}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to revoke token"
+        )
+
+
+# revoke_all_user_tokens removed - now properly implemented via token_valid_after in auth_service.logout_all_devices()
+
+
+def cleanup_expired_tokens(db) -> int:
+    """
+    Remove expired tokens from blacklist (can be run as periodic job)
+    
+    Returns:
+        Number of expired tokens removed
+    """
+    try:
+        now = datetime.utcnow().isoformat()
+        result = db.table("token_blacklist").delete().lt("expires_at", now).execute()
+        count = len(result.data) if result.data else 0
+        logger.info(f"Cleaned up {count} expired tokens from blacklist")
+        return count
+    except Exception as e:
+        logger.error(f"Failed to cleanup expired tokens: {str(e)}")
+        return 0
+
+
+# =====================================================
+# AUTHENTICATION DEPENDENCIES
+# =====================================================
+
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Security(security),
+    db = Depends(get_db_client)
+) -> TokenData:
+    """
+    Dependency to get current authenticated user from JWT token
+    
+    Args:
+        credentials: Bearer token from Authorization header
+    
+    Returns:
+        TokenData object with user information
+    
+    Raises:
+        HTTPException: If authentication fails
+    """
+    token = credentials.credentials
+    token_data = verify_token(token, db)
+    
+    # Verify user exists and is active
+    try:
+        user_response = db.table("profiles").select(
+            "id, email, user_role, is_active"
+        ).eq("id", token_data.sub).single().execute()
+        
+        if not user_response.data:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="User not found",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        
+        user = user_response.data
+        
+        if not user.get("is_active", False):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User account is inactive"
+            )
+        
+        return TokenData(
+            user_id=user["id"],
+            email=user["email"],
+            user_role=user["user_role"],
+            jti=token_data.jti,
+            exp=datetime.utcfromtimestamp(token_data.exp) if token_data.exp else None
+        )
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to get user: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Authentication failed"
+        )
+
+
+async def get_current_user_id(
+    current_user: TokenData = Depends(get_current_user)
+) -> str:
+    """
+    Dependency to get only the user ID
+    
+    Args:
+        current_user: Current authenticated user
+    
+    Returns:
+        User ID string
+    """
+    return current_user.user_id
+
+
+# =====================================================
+# ROLE-BASED AUTHORIZATION
+# =====================================================
+
+class RoleChecker:
+    """
+    Dependency class to check if user has required role(s)
+    
+    Usage:
+        @router.get("/admin-only", dependencies=[Depends(RoleChecker(["admin"]))])
+        async def admin_endpoint():
+            pass
+    """
+    
+    def __init__(self, allowed_roles: List[str]):
+        self.allowed_roles = allowed_roles
+    
+    async def __call__(self, current_user: TokenData = Depends(get_current_user)):
+        if current_user.user_role not in self.allowed_roles:
+            logger.warning(
+                f"User {current_user.user_id} with role '{current_user.user_role}' "
+                f"attempted to access resource requiring roles: {self.allowed_roles}"
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Insufficient permissions. Required role: {', '.join(self.allowed_roles)}"
+            )
+        return current_user
+
+
+# =====================================================
+# SPECIFIC ROLE DEPENDENCIES
+# =====================================================
+
+async def require_admin(current_user: TokenData = Depends(get_current_user)) -> TokenData:
+    """
+    Dependency to require admin role
+    
+    Args:
+        current_user: Current authenticated user
+    
+    Returns:
+        TokenData if user is admin
+    
+    Raises:
+        HTTPException: If user is not admin
+    """
+    if current_user.user_role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin access required"
+        )
+    return current_user
+
+
+async def require_rm(current_user: TokenData = Depends(get_current_user)) -> TokenData:
+    """
+    Dependency to require RM (Relationship Manager) role or admin
+    
+    Args:
+        current_user: Current authenticated user
+    
+    Returns:
+        TokenData if user is RM or admin
+    
+    Raises:
+        HTTPException: If user is not RM or admin
+    """
+    if current_user.user_role not in ["relationship_manager", "admin"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Relationship Manager access required"
+        )
+    return current_user
+
+
+async def require_vendor(current_user: TokenData = Depends(get_current_user)) -> TokenData:
+    """
+    Dependency to require vendor role
+    
+    Args:
+        current_user: Current authenticated user
+    
+    Returns:
+        TokenData if user is vendor
+    
+    Raises:
+        HTTPException: If user is not vendor
+    """
+    if current_user.user_role != "vendor":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Vendor access required"
+        )
+    return current_user
+
+
+async def require_customer(current_user: TokenData = Depends(get_current_user)) -> TokenData:
+    """
+    Dependency to require customer role
+    
+    Args:
+        current_user: Current authenticated user
+    
+    Returns:
+        TokenData if user is customer
+    
+    Raises:
+        HTTPException: If user is not customer
+    """
+    if current_user.user_role != "customer":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Customer access required"
+        )
+    return current_user
+
+
+# =====================================================
+# SPECIAL TOKEN GENERATION
+# =====================================================
+
+def create_registration_token(request_id: str, salon_id: str, owner_email: str) -> str:
+    """
+    Create special JWT token for vendor registration link
+    Shorter expiration time (7 days)
+    
+    Args:
+        request_id: Vendor join request ID
+        salon_id: Salon ID
+        owner_email: Vendor owner email
+    
+    Returns:
+        Encoded JWT token for registration
+    """
+    data = {
+        "sub": "registration",
+        "request_id": request_id,
+        "salon_id": salon_id,
+        "email": owner_email,
+        "type": "registration"
+    }
+    
+    expire = datetime.utcnow() + timedelta(days=7)
+    data.update({"exp": expire})
+    
+    token = jwt.encode(
+        data,
+        settings.JWT_SECRET_KEY,
+        algorithm=settings.JWT_ALGORITHM
+    )
+    
+    return token
+
+
+def verify_registration_token(token: str) -> dict:
+    """
+    Verify registration token and extract data
+    
+    Args:
+        token: Registration JWT token
+    
+    Returns:
+        Dictionary with request_id, salon_id, email
+    
+    Raises:
+        HTTPException: If token is invalid or expired
+    """
+    try:
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET_KEY,
+            algorithms=[settings.JWT_ALGORITHM]
+        )
+        
+        if payload.get("type") != "registration":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid token type"
+            )
+        
+        return {
+            "request_id": payload.get("request_id"),
+            "salon_id": payload.get("salon_id"),
+            "email": payload.get("email")
+        }
+    
+    except JWTError as e:
+        logger.error(f"Registration token verification failed: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired registration token"
+        )
+
+
+# =====================================================
+# UTILITY FUNCTIONS
+# =====================================================
+
+async def get_user_salon_id(user_id: str, db = Depends(get_db_client)) -> Optional[str]:
+    """
+    Get salon ID for vendor user
+    
+    Args:
+        user_id: User ID
+    
+    Returns:
+        Salon ID if user is vendor owner, None otherwise
+    """
+    try:
+        response = db.table("salons").select("id").eq(
+            "owner_id", user_id
+        ).eq("is_active", True).single().execute()
+        
+        return response.data.get("id") if response.data else None
+    
+    except Exception:
+        return None
+
+
+async def verify_salon_access(user: TokenData, salon_id: str, db = Depends(get_db_client)) -> bool:
+    """
+    Verify if user has access to specific salon
+    
+    Args:
+        user: Current user token data
+        salon_id: Salon ID to check access
+    
+    Returns:
+        True if user has access, False otherwise
+    """
+    # Admins have access to all salons
+    if user.user_role == "admin":
+        return True
+    
+    # Vendors can only access their own salon
+    if user.user_role == "vendor":
+        user_salon_id = await get_user_salon_id(user.user_id, db)
+        return user_salon_id == salon_id
+    
+    return False
